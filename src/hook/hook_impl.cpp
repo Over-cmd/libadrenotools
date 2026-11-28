@@ -56,6 +56,10 @@ void ensure_kbase_env_defaults() {
     }
 }
 
+bool is_mali_device_present() {
+    return access("/dev/mali0", R_OK | W_OK) == 0;
+}
+
 } // namespace
 
 __attribute__((visibility("default"))) void init_hook_param(const void *param) {
@@ -241,7 +245,6 @@ __attribute__((visibility("default"))) int hook_gsl_memory_alloc_pure_64(uint64_
     }
 }
 
-// 🟢 CORRECCIÓN MALI: Liberación limpia segura para multihilos y sin llamadas ioctl de Adreno
 __attribute__((visibility("default"))) int hook_gsl_memory_free_pure(void *memDesc) {
     auto gslMemDesc{reinterpret_cast<GslMemDesc *>(memDesc)};
     if (!gslMemDesc)
@@ -251,34 +254,29 @@ __attribute__((visibility("default"))) int hook_gsl_memory_free_pure(void *memDe
         const uint64_t prev_gpuaddr = gslMemDesc->gpuaddr;
         const size_t prev_size = static_cast<size_t>(gslMemDesc->size);
 
-        {
-            std::lock_guard<std::mutex> lock(kgsl_mutex);
-            if (kgsl_fd < 0) {
-                kgsl_fd = open("/dev/mali0", O_RDWR);
-                if (kgsl_fd < 0) {
-                    kgsl_fd = open("/dev/kgsl-3d0", O_RDWR);
-                }
-            }
-        }
-
-        // Realizamos la limpieza local en hardware Mali de forma segura
         if (gslMemDesc->hostptr && prev_size > 0) {
             munmap(gslMemDesc->hostptr, prev_size);
         }
         gslMemDesc->hostptr = nullptr;
         gslMemDesc->gpuaddr = 0;
 
-        // Si por alguna razón está corriendo sobre un entorno Adreno real, ejecuta su ioctl de manera aislada
-        if (kgsl_fd >= 0 && prev_gpuaddr != 0) {
-            kgsl_gpumem_get_info info{
-                .gpuaddr = prev_gpuaddr
-            };
+        if (!is_mali_device_present() && prev_gpuaddr != 0) {
+            std::lock_guard<std::mutex> lock(kgsl_mutex);
+            if (kgsl_fd < 0) {
+                kgsl_fd = open("/dev/kgsl-3d0", O_RDWR);
+            }
 
-            if (ioctl(kgsl_fd, IOCTL_KGSL_GPUMEM_GET_INFO, &info) >= 0) {
-                kgsl_gpuobj_free args{
-                    .id = info.id,
+            if (kgsl_fd >= 0) {
+                kgsl_gpumem_get_info info{
+                    .gpuaddr = prev_gpuaddr
                 };
-                ioctl(kgsl_fd, IOCTL_KGSL_GPUOBJ_FREE, &args);
+
+                if (ioctl(kgsl_fd, IOCTL_KGSL_GPUMEM_GET_INFO, &info) >= 0) {
+                    kgsl_gpuobj_free args{
+                        .id = info.id,
+                    };
+                    ioctl(kgsl_fd, IOCTL_KGSL_GPUOBJ_FREE, &args);
+                }
             }
         }
 
